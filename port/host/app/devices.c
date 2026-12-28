@@ -1,0 +1,736 @@
+/* The keyboard, the mouse and the gamepads (devices.h): what each device holds, turned into the DS's
+ * buttons and the port's actions through the player's profile (bindings.c) and published for the game.
+ * Only one gamepad plays: the first connected, or the last used when it goes away. */
+#if defined(__ANDROID__)
+#include <sys/system_properties.h>
+#endif
+#include "devices.h"
+#include "instance.h"
+#include "../screens/ui_text.h"
+
+#include <stdio.h>
+#include <string.h>
+
+typedef struct Pad {
+    SDL_JoystickID id;
+    SDL_Gamepad *gamepad;
+    Uint64 last_used; /* SDL_GetTicks() of its last button press */
+    int by_mark;      /* its face buttons come named by their marks (marked_pad) */
+} Pad;
+
+/* AYN's built-in pads (Odin, Thor): marked the Nintendo way, A on the right, and Android names their
+ * face buttons by mark, so SDL's "south" is the button marked A on the right. */
+#define AYN_VENDOR 0x2020
+/* Retroid's built-in pad, the same way (a Pocket Duo Lite's, 2022:3001: its A, on the right, came as "south") */
+#define RETROID_VENDOR 0x2022
+
+static KhdaysProfile profile;
+static KhdaysPublish publish;
+static void (*touch_apply)(const KhdaysProfile *profile, KhdaysInputSnapshot *snapshot);
+static void (*touch_relayout)(void);
+static KhdaysDeviceState state;
+static KhdaysInputSnapshot snapshot;
+
+/* The stylus from a finger (khdays_devices_set_stylus_map): the map, the finger that is the stylus while
+ * `stylus_down`, and its DS dot. */
+static int (*stylus_map)(float nx, float ny, int *ds_x, int *ds_y);
+static SDL_FingerID stylus_finger;
+static int stylus_down, stylus_x, stylus_y;
+static int game_input = 1;    /* 0 while the settings menu has the input */
+static int settings_request;  /* the settings button was pressed */
+static int hud_mode_requests; /* presses of the HUD mode button not taken yet */
+static int input_log = -1;    /* KHDAYS_INPUT_LOG: each gamepad button and the pad's mapping, in the log */
+static int combo_exit_said;
+/* A notch of the wheel is a press held this long, so the game, reading its buttons once a frame of
+ * its own (30 a second in the field), sees it once */
+#define WHEEL_PRESS_MS 100
+static Uint64 wheel_until[2]; /* SDL_GetTicks() when each wheel direction's press ends, 0 none */
+
+/* The connected gamepads, in the order they arrived; `active` is the index
+ * of the one that plays, or -1. */
+static Pad *pads;
+static int pad_count, pad_room;
+static int active = -1;
+
+/* Messages for the settings menu's notice line, oldest first. */
+typedef char Notice[160];
+static Notice *notices;
+static int notice_count, notice_room;
+/* Controllers already reported as unusable (so each is reported once). */
+static SDL_JoystickID *ignored;
+static int ignored_count, ignored_room;
+
+/* Makes room for `need` items of `item` bytes in *items. Returns 0 if memory
+ * ran out (the caller then does without). */
+static int make_room(void **items, int *room, int need, size_t item)
+{
+    void *bigger;
+    int size;
+    if (need <= *room) {
+        return 1;
+    }
+    size = *room > 0 ? *room * 2 : 8;
+    while (size < need) {
+        size *= 2;
+    }
+    bigger = SDL_realloc(*items, (size_t)size * item);
+    if (bigger == NULL) {
+        return 0;
+    }
+    *items = bigger;
+    *room = size;
+    return 1;
+}
+
+/* Logs a problem and keeps it for the settings menu's notice line. */
+static void notice(const char *text)
+{
+    fprintf(stderr, "host: %s\n", text);
+    if (make_room((void **)&notices, &notice_room, notice_count + 1, sizeof(Notice))) {
+        SDL_strlcpy(notices[notice_count++], text, sizeof(Notice));
+    }
+}
+
+int khdays_devices_take_notice(char *text, int size)
+{
+    if (notice_count == 0) {
+        return 0;
+    }
+    SDL_strlcpy(text, notices[0], (size_t)size);
+    memmove(notices[0], notices[1], sizeof(Notice) * (size_t)(notice_count - 1));
+    --notice_count;
+    return 1;
+}
+
+/* Works out the snapshot from what is held, and publishes it for the game. */
+static void send(void)
+{
+    snapshot.ui_open = 0;
+    khdays_bindings_resolve(&profile, &state, &snapshot);
+    if (touch_apply != NULL) {
+        touch_apply(&profile, &snapshot);
+    }
+    snapshot.touching = (uint8_t)stylus_down;
+    snapshot.touch_x = (uint16_t)(stylus_down ? stylus_x : 0);
+    snapshot.touch_y = (uint16_t)(stylus_down ? stylus_y : 0);
+    if (!game_input) {
+        /* The settings menu has the input: the game sees nothing held. */
+        memset(&snapshot, 0, sizeof(snapshot));
+        snapshot.ui_open = 1;
+    }
+    if (publish != NULL) {
+        publish(&snapshot);
+    }
+}
+
+void khdays_devices_set_touch(void (*apply)(const KhdaysProfile *profile, KhdaysInputSnapshot *snapshot),
+                              void (*relayout)(void))
+{
+    touch_apply = apply;
+    touch_relayout = relayout;
+}
+
+void khdays_devices_resend(void)
+{
+    send();
+}
+
+void khdays_devices_set_stylus_map(int (*map)(float nx, float ny, int *ds_x, int *ds_y))
+{
+    stylus_map = map;
+    if (stylus_down) {
+        stylus_down = 0;
+        send();
+    }
+}
+
+/* A finger's event: the stylus pressed, moved or lifted. */
+static void finger(const SDL_Event *event)
+{
+    const SDL_FingerID id = event->tfinger.fingerID;
+    int x = 0, y = 0;
+    if (event->type == SDL_EVENT_FINGER_DOWN) {
+        if (stylus_down || !game_input || stylus_map == NULL || !profile.touch.stylus ||
+            !stylus_map(event->tfinger.x, event->tfinger.y, &x, &y)) {
+            return; /* a second finger, one off the lower screen, or the setting off: not the stylus */
+        }
+        stylus_finger = id;
+        stylus_down = 1;
+    } else if (!stylus_down || id != stylus_finger) {
+        return;
+    } else if (event->type == SDL_EVENT_FINGER_MOTION) {
+        if (!stylus_map(event->tfinger.x, event->tfinger.y, &x, &y)) {
+            stylus_down = 0; /* off the lower screen: lifted, as a stylus leaving the screen is */
+        }
+    } else {
+        stylus_down = 0; /* up, or cancelled */
+    }
+    if (stylus_down) {
+        stylus_x = x;
+        stylus_y = y;
+    }
+    send();
+}
+
+void khdays_devices_init(const KhdaysProfile *p, KhdaysPublish to)
+{
+    profile = *p;
+    khdays_hud_layout_set(p->hud_layout.custom ? p->hud_layout.place : NULL);
+    khdays_hud_settings_publish(p->enh.hud);
+    khdays_character_shadows_publish(p->enh.character_shadows);
+    publish = to;
+    khdays_bindings_reset(&state);
+    send();
+}
+
+void khdays_devices_set_profile(const KhdaysProfile *p)
+{
+    khdays_hud_layout_set(p->hud_layout.custom ? p->hud_layout.place : NULL);
+    if (touch_relayout != NULL) {
+        touch_relayout();
+    }
+    profile = *p;
+    if (!p->touch.stylus) {
+        stylus_down = 0; /* the setting turned off with a finger down: lifted */
+    }
+    khdays_hud_settings_publish(p->enh.hud);
+    khdays_character_shadows_publish(p->enh.character_shadows);
+    send();
+}
+
+const KhdaysProfile *khdays_devices_profile(void)
+{
+    return &profile;
+}
+
+const KhdaysDeviceState *khdays_devices_state(void)
+{
+    return &state;
+}
+
+void khdays_devices_set_game_input(int on)
+{
+    if (on && !game_input) {
+        khdays_bindings_mask_held(&state);
+    }
+    if (!on) {
+        stylus_down = 0; /* a finger held across the menu is not the stylus when the game resumes */
+    }
+    game_input = on;
+    send();
+}
+
+int khdays_devices_take_hud_mode_request(void)
+{
+    const int requests = hud_mode_requests;
+    hud_mode_requests = 0;
+    return requests;
+}
+
+int khdays_devices_take_settings_request(void)
+{
+    const int request = settings_request;
+    settings_request = 0;
+    return request;
+}
+
+const char *khdays_devices_gamepad_name(void)
+{
+    if (active >= 0 && SDL_GetGamepadVendor(pads[active].gamepad) == AYN_VENDOR) {
+        return khdays_text(TXT_BUILT_IN_PAD); /* Android names an AYN handheld's own "Odin Controller" */
+    }
+    return active >= 0 ? SDL_GetGamepadName(pads[active].gamepad) : NULL;
+}
+
+/* The AYANEO Pocket AIR Mini's own pad: Android names it an Xbox 360 pad, but it sends its face buttons by their
+ * Nintendo marks (A on the right sends A), as AYN's do. Known by the system's name and the pad's IDs. */
+#define AIR_MINI_DEVICE "Pocket AIR Mini"
+#define AIR_MINI_VENDOR 0x045e
+#define AIR_MINI_PRODUCT 0x028e
+
+static int air_mini_pad(SDL_Gamepad *gamepad)
+{
+#if defined(__ANDROID__)
+    static int device = -1; /* the system's name looked at once: 1 this handheld */
+    if (device < 0) {
+        char name[PROP_VALUE_MAX] = "";
+        __system_property_get("ro.fota.device", name);
+        device = strcmp(name, AIR_MINI_DEVICE) == 0;
+    }
+    return device && SDL_GetGamepadVendor(gamepad) == AIR_MINI_VENDOR &&
+           SDL_GetGamepadProduct(gamepad) == AIR_MINI_PRODUCT;
+#else
+    (void)gamepad;
+    return 0;
+#endif
+}
+
+/* Whether a gamepad names its face buttons by mark rather than by position. */
+static int marked_pad(SDL_Gamepad *gamepad)
+{
+    const Uint16 vendor = SDL_GetGamepadVendor(gamepad);
+    return vendor == AYN_VENDOR || vendor == RETROID_VENDOR || air_mini_pad(gamepad);
+}
+
+int khdays_devices_pad_marked(SDL_Gamepad *gamepad)
+{
+    return marked_pad(gamepad);
+}
+
+/* The face button in a position, for a pad that names them by their Nintendo
+ * marks (the swap is its own reverse). */
+static SDL_GamepadButton by_position(SDL_GamepadButton button, int by_mark)
+{
+    if (!by_mark) {
+        return button;
+    }
+    switch (button) {
+    case SDL_GAMEPAD_BUTTON_SOUTH: return SDL_GAMEPAD_BUTTON_EAST;
+    case SDL_GAMEPAD_BUTTON_EAST: return SDL_GAMEPAD_BUTTON_SOUTH;
+    case SDL_GAMEPAD_BUTTON_WEST: return SDL_GAMEPAD_BUTTON_NORTH;
+    case SDL_GAMEPAD_BUTTON_NORTH: return SDL_GAMEPAD_BUTTON_WEST;
+    default: return button;
+    }
+}
+
+/* Our input number for one of SDL's gamepad buttons (both are named by
+ * position), or -1. The paddles follow the Xbox Elite's P1-P4: upper right,
+ * lower right, upper left, lower left. */
+static int pad_input(SDL_GamepadButton sdl_button, int by_mark)
+{
+    const SDL_GamepadButton button = by_position(sdl_button, by_mark);
+    switch (button) {
+    case SDL_GAMEPAD_BUTTON_SOUTH: return KHDAYS_PAD_SOUTH;
+    case SDL_GAMEPAD_BUTTON_EAST: return KHDAYS_PAD_EAST;
+    case SDL_GAMEPAD_BUTTON_WEST: return KHDAYS_PAD_WEST;
+    case SDL_GAMEPAD_BUTTON_NORTH: return KHDAYS_PAD_NORTH;
+    case SDL_GAMEPAD_BUTTON_DPAD_UP: return KHDAYS_PAD_DPUP;
+    case SDL_GAMEPAD_BUTTON_DPAD_DOWN: return KHDAYS_PAD_DPDOWN;
+    case SDL_GAMEPAD_BUTTON_DPAD_LEFT: return KHDAYS_PAD_DPLEFT;
+    case SDL_GAMEPAD_BUTTON_DPAD_RIGHT: return KHDAYS_PAD_DPRIGHT;
+    case SDL_GAMEPAD_BUTTON_LEFT_SHOULDER: return KHDAYS_PAD_LEFTSHOULDER;
+    case SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER: return KHDAYS_PAD_RIGHTSHOULDER;
+    case SDL_GAMEPAD_BUTTON_LEFT_STICK: return KHDAYS_PAD_LEFTSTICK;
+    case SDL_GAMEPAD_BUTTON_RIGHT_STICK: return KHDAYS_PAD_RIGHTSTICK;
+    case SDL_GAMEPAD_BUTTON_START: return KHDAYS_PAD_START;
+    case SDL_GAMEPAD_BUTTON_BACK: return KHDAYS_PAD_BACK;
+    case SDL_GAMEPAD_BUTTON_GUIDE: return KHDAYS_PAD_GUIDE;
+    case SDL_GAMEPAD_BUTTON_MISC1: return KHDAYS_PAD_MISC1;
+    case SDL_GAMEPAD_BUTTON_TOUCHPAD: return KHDAYS_PAD_TOUCHPAD;
+    case SDL_GAMEPAD_BUTTON_RIGHT_PADDLE1: return KHDAYS_PAD_PADDLE1;
+    case SDL_GAMEPAD_BUTTON_RIGHT_PADDLE2: return KHDAYS_PAD_PADDLE2;
+    case SDL_GAMEPAD_BUTTON_LEFT_PADDLE1: return KHDAYS_PAD_PADDLE3;
+    case SDL_GAMEPAD_BUTTON_LEFT_PADDLE2: return KHDAYS_PAD_PADDLE4;
+    default: return -1;
+    }
+}
+
+SDL_Gamepad *khdays_devices_gamepad(void)
+{
+    return active >= 0 ? pads[active].gamepad : NULL;
+}
+
+/* SDL's button for one of our input numbers (the reverse of pad_input). */
+SDL_GamepadButton khdays_devices_sdl_button(int input)
+{
+    for (int b = 0; b < SDL_GAMEPAD_BUTTON_COUNT; ++b) {
+        if (pad_input((SDL_GamepadButton)b, active >= 0 && pads[active].by_mark) == input) {
+            return (SDL_GamepadButton)b;
+        }
+    }
+    return SDL_GAMEPAD_BUTTON_INVALID;
+}
+
+/* Forgets everything the active gamepad held. */
+static void clear_pad_state(void)
+{
+    memset(state.pad, 0, sizeof(state.pad));
+    memset(state.pad_masked, 0, sizeof(state.pad_masked));
+    memset(state.trigger, 0, sizeof(state.trigger));
+    memset(state.stick, 0, sizeof(state.stick));
+    memset(state.stick_masked, 0, sizeof(state.stick_masked));
+}
+
+/* Reads the active gamepad as it is now (when the window gets the focus back). */
+static void read_active_pad(void)
+{
+    clear_pad_state();
+    if (active < 0) {
+        return;
+    }
+    for (int b = 0; b < SDL_GAMEPAD_BUTTON_COUNT; ++b) {
+        const int input = pad_input((SDL_GamepadButton)b, pads[active].by_mark);
+        if (input >= 0) {
+            state.pad[input] = SDL_GetGamepadButton(pads[active].gamepad, (SDL_GamepadButton)b);
+        }
+    }
+    state.stick[0][0] = SDL_GetGamepadAxis(pads[active].gamepad, SDL_GAMEPAD_AXIS_LEFTX);
+    state.stick[0][1] = SDL_GetGamepadAxis(pads[active].gamepad, SDL_GAMEPAD_AXIS_LEFTY);
+    state.stick[1][0] = SDL_GetGamepadAxis(pads[active].gamepad, SDL_GAMEPAD_AXIS_RIGHTX);
+    state.stick[1][1] = SDL_GetGamepadAxis(pads[active].gamepad, SDL_GAMEPAD_AXIS_RIGHTY);
+    state.trigger[0] = SDL_GetGamepadAxis(pads[active].gamepad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER);
+    state.trigger[1] = SDL_GetGamepadAxis(pads[active].gamepad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER);
+}
+
+/* Which connected gamepad this copy plays with: the first (0), or for player
+ * N's copy on the same PC the Nth one (N-1; host/app/instance.h). */
+static int own_pad(void)
+{
+    const int slot = khdays_host_player_slot_taken();
+    return slot > 1 ? slot - 1 : 0;
+}
+
+/* The index of gamepad `id` in `pads`, or -1. */
+static int find_pad(SDL_JoystickID id)
+{
+    for (int i = 0; i < pad_count; ++i) {
+        if (pads[i].id == id) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+/* The gamepad used since the keyboard or the mouse last were (khdays_devices_pad_in_use). */
+static int pad_in_use;
+
+/* Some pads' mappings have no Start/Select in them (SDL 3.4.12's own for the R36S' "GO-Super Gamepad": its
+ * mapping string has no start:/back: at all, and the game never sees START -- measured on the R36S 27/12/2026:
+ * 2h25 of play recorded not one START or SELECT bit). The pad has the buttons (17 raw buttons); the missing
+ * fields are the ones of the same pad's entry in PortMaster's gamecontrollerdb.txt (back:b12, start:b13,
+ * guide:b16, leftstick:b14, rightstick:b15). A mapping the player set in SDL_GAMECONTROLLERCONFIG is left
+ * alone, and so is a pad whose mapping already has start:/back:. */
+static void pad_fix_mapping(SDL_JoystickID id)
+{
+    SDL_GUID guid = SDL_GetJoystickGUIDForID(id);
+    char text[64], fixed[600], extra[160];
+    char *mapping, *at;
+    const char *platform = ",platform:Linux,";
+    if (SDL_getenv("SDL_GAMECONTROLLERCONFIG") != NULL) {
+        return;
+    }
+    SDL_GUIDToString(guid, text, sizeof(text));
+    mapping = SDL_GetGamepadMappingForGUID(guid);
+    if (mapping == NULL) {
+        return;
+    }
+    extra[0] = '\0';
+    if (SDL_strstr(mapping, "start:") == NULL) {
+        SDL_strlcat(extra, ",start:b13", sizeof(extra));
+    }
+    if (SDL_strstr(mapping, "back:") == NULL) {
+        SDL_strlcat(extra, ",back:b12", sizeof(extra));
+    }
+    if (SDL_strstr(mapping, "guide:") == NULL) {
+        SDL_strlcat(extra, ",guide:b16", sizeof(extra));
+    }
+    if (SDL_strstr(mapping, "leftstick:") == NULL) {
+        SDL_strlcat(extra, ",leftstick:b14", sizeof(extra));
+    }
+    if (SDL_strstr(mapping, "rightstick:") == NULL) {
+        SDL_strlcat(extra, ",rightstick:b15", sizeof(extra));
+    }
+    if (extra[0] == '\0') {
+        SDL_free(mapping);
+        return;
+    }
+    at = SDL_strstr(mapping, platform);
+    if (at != NULL) {
+        const size_t head = (size_t)(at - mapping);
+        SDL_snprintf(fixed, sizeof(fixed), "%.*s%s%s", (int)head, mapping, extra, at);
+        if (SDL_AddGamepadMapping(fixed)) {
+            fprintf(stderr, "input: the pad's mapping had no Start/Select; fields added:%s\n", extra);
+        }
+    }
+    SDL_free(mapping);
+}
+
+static void gamepad_added(SDL_JoystickID id)
+{
+    SDL_Gamepad *gamepad;
+    if (find_pad(id) >= 0 || !make_room((void **)&pads, &pad_room, pad_count + 1, sizeof(Pad))) {
+        return;
+    }
+    pad_fix_mapping(id);
+    gamepad = SDL_OpenGamepad(id);
+    if (gamepad == NULL) {
+        char text[160];
+        SDL_snprintf(text, sizeof(text), khdays_text(TXT_GAMEPAD_NOT_OPENED), SDL_GetError());
+        notice(text);
+        return;
+    }
+    pads[pad_count] = (Pad){id, gamepad, 0, marked_pad(gamepad)};
+    if (active < 0 && pad_count >= own_pad()) {
+        active = pad_count; /* the first one connected plays (for player N's copy, the Nth) */
+        clear_pad_state();
+#if defined(__ANDROID__)
+        /* a handheld's own controls (or a pad connected to a phone) are what it is played with until the screen is
+         * touched: no touch screen's gear before a button is pressed */
+        pad_in_use = 1;
+#endif
+    }
+    ++pad_count;
+    fprintf(stderr, "host: gamepad connected: %s%s%s\n", SDL_GetGamepadName(gamepad),
+            active == pad_count - 1 ? " (playing)" : "",
+            pads[pad_count - 1].by_mark ? " (face buttons by mark)" : "");
+    if (input_log < 0) {
+        input_log = SDL_getenv("KHDAYS_INPUT_LOG") != NULL;
+    }
+    if (input_log) {
+        char *mapping = SDL_GetGamepadMapping(gamepad);
+        fprintf(stderr, "input: mapping: %s\n", mapping != NULL ? mapping : "(none)");
+        SDL_free(mapping);
+    }
+}
+
+static void gamepad_removed(SDL_JoystickID id)
+{
+    const int i = find_pad(id);
+    int next = -1;
+    if (i < 0) {
+        return;
+    }
+    fprintf(stderr, "host: gamepad disconnected: %s\n", SDL_GetGamepadName(pads[i].gamepad));
+    SDL_CloseGamepad(pads[i].gamepad);
+    memmove(&pads[i], &pads[i + 1], sizeof(Pad) * (size_t)(pad_count - i - 1));
+    --pad_count;
+    if (active == i) {
+        /* Release everything it held. From now on the most recently used of
+         * the others plays, if any -- or, for another player's copy on the
+         * same PC, the Nth one still connected (the others belong to the other
+         * players). */
+        clear_pad_state();
+        if (own_pad() > 0) {
+            next = pad_count > own_pad() ? own_pad() : -1;
+        } else {
+            for (int p = 0; p < pad_count; ++p) {
+                if (next < 0 || pads[p].last_used > pads[next].last_used) {
+                    next = p;
+                }
+            }
+        }
+        active = next;
+        if (active >= 0) {
+            fprintf(stderr, "host: now playing: %s\n", SDL_GetGamepadName(pads[active].gamepad));
+        }
+    } else if (active > i) {
+        --active;
+    }
+}
+
+/* A controller SDL does not see as a gamepad: tell the player once. */
+static void joystick_added(SDL_JoystickID id)
+{
+    char text[160];
+    if (SDL_IsGamepad(id)) {
+        return; /* it arrives as a gamepad too */
+    }
+    for (int i = 0; i < ignored_count; ++i) {
+        if (ignored[i] == id) {
+            return; /* already reported */
+        }
+    }
+    if (make_room((void **)&ignored, &ignored_room, ignored_count + 1, sizeof(SDL_JoystickID))) {
+        ignored[ignored_count++] = id;
+    }
+    SDL_snprintf(text, sizeof(text), khdays_text(TXT_NOT_A_GAMEPAD),
+                 SDL_GetJoystickNameForID(id) ? SDL_GetJoystickNameForID(id) : khdays_text(TXT_A_CONTROLLER));
+    notice(text);
+}
+
+
+int khdays_devices_pad_in_use(void)
+{
+    return pad_in_use && khdays_devices_gamepad() != NULL;
+}
+
+void khdays_devices_screen_touched(void)
+{
+    pad_in_use = 0;
+}
+
+static void pad_button(SDL_JoystickID id, SDL_GamepadButton button, int down)
+{
+    const int i = find_pad(id);
+    const int input = i >= 0 ? pad_input(button, pads[i].by_mark) : -1;
+    if (input < 0) {
+        return;
+    }
+    if (down) {
+        pads[i].last_used = SDL_GetTicks();
+    }
+    if (i != active) {
+        return; /* only one gamepad plays */
+    }
+    pad_in_use = pad_in_use || down;
+    state.pad[input] = (uint8_t)down;
+    if (input_log < 0) {
+        input_log = SDL_getenv("KHDAYS_INPUT_LOG") != NULL;
+    }
+    if (input_log) {
+        fprintf(stderr, "input: %s %d (%s)\n", down ? "down" : "up", (int)input,
+                input == KHDAYS_PAD_START ? "START" : input == KHDAYS_PAD_BACK ? "SELECT" : "");
+    }
+    /* Select + Start held together: out (the handhelds' way, as ArkOS/DarkOSen players expect) */
+    if (down && state.pad[KHDAYS_PAD_START] && state.pad[KHDAYS_PAD_BACK]) {
+        SDL_Event quit;
+        SDL_zero(quit);
+        quit.type = SDL_EVENT_QUIT;
+        if (!combo_exit_said) {
+            combo_exit_said = 1;
+            fprintf(stderr, "host: Select + Start: leaving the game\n");
+        }
+        SDL_PushEvent(&quit);
+    }
+    if (down &&
+        khdays_profile_owner(&profile, KHDAYS_DEVICE_GAMEPAD, KHDAYS_LAYER_BASE, input) == KHDAYS_ACT_OPEN_SETTINGS) {
+        settings_request = 1;
+    }
+    if (down &&
+        khdays_profile_owner(&profile, KHDAYS_DEVICE_GAMEPAD, KHDAYS_LAYER_BASE, input) == KHDAYS_ACT_HUD_MODE) {
+        ++hud_mode_requests;
+    }
+}
+
+static void pad_axis(SDL_JoystickID id, SDL_GamepadAxis axis, int16_t value)
+{
+    if (find_pad(id) != active) {
+        return;
+    }
+    if (value > 16384 || value < -16384) {
+        pad_in_use = 1; /* past half its travel: the stick or trigger is being used */
+    }
+    switch (axis) {
+    case SDL_GAMEPAD_AXIS_LEFTX: state.stick[0][0] = value; break;
+    case SDL_GAMEPAD_AXIS_LEFTY: state.stick[0][1] = value; break;
+    case SDL_GAMEPAD_AXIS_RIGHTX: state.stick[1][0] = value; break;
+    case SDL_GAMEPAD_AXIS_RIGHTY: state.stick[1][1] = value; break;
+    case SDL_GAMEPAD_AXIS_LEFT_TRIGGER: state.trigger[0] = value; break;
+    case SDL_GAMEPAD_AXIS_RIGHT_TRIGGER: state.trigger[1] = value; break;
+    default: break;
+    }
+}
+
+static void read_keyboard(void)
+{
+    int count = 0;
+    const bool *keys = SDL_GetKeyboardState(&count);
+    for (int k = 0; k < KHDAYS_KEY_COUNT; ++k) {
+        state.key[k] = (uint8_t)(k < count && keys[k]);
+    }
+}
+
+/* A mouse input pressed: its HUD mode request, if it is that button's */
+static void mouse_pressed(int mouse)
+{
+    pad_in_use = 0;
+    if (khdays_profile_owner(&profile, KHDAYS_DEVICE_KEYBOARD, KHDAYS_LAYER_BASE, KHDAYS_MOUSE_INPUT + mouse) ==
+        KHDAYS_ACT_HUD_MODE) {
+        ++hud_mode_requests;
+    }
+}
+
+void khdays_devices_frame(void)
+{
+    const Uint64 now = SDL_GetTicks();
+    int changed = 0;
+    for (int w = 0; w < 2; ++w) {
+        if (wheel_until[w] != 0 && now >= wheel_until[w]) {
+            wheel_until[w] = 0;
+            state.mouse[KHDAYS_MOUSE_WHEEL_UP + w] = 0;
+            changed = 1;
+        }
+    }
+    if (changed) {
+        send();
+    }
+}
+
+void khdays_devices_handle(const SDL_Event *event, SDL_Renderer *renderer)
+{
+    (void)renderer;
+    switch (event->type) {
+    case SDL_EVENT_FINGER_DOWN:
+    case SDL_EVENT_FINGER_MOTION:
+    case SDL_EVENT_FINGER_UP:
+    case SDL_EVENT_FINGER_CANCELED:
+        finger(event);
+        break;
+    case SDL_EVENT_KEY_DOWN:
+    case SDL_EVENT_KEY_UP:
+        pad_in_use = event->type == SDL_EVENT_KEY_DOWN ? 0 : pad_in_use;
+        read_keyboard();
+        if (event->type == SDL_EVENT_KEY_DOWN && !event->key.repeat &&
+            khdays_profile_owner(&profile, KHDAYS_DEVICE_KEYBOARD, KHDAYS_LAYER_BASE, (int)event->key.scancode) ==
+                KHDAYS_ACT_HUD_MODE) {
+            ++hud_mode_requests;
+        }
+        break;
+    case SDL_EVENT_MOUSE_BUTTON_DOWN:
+    case SDL_EVENT_MOUSE_BUTTON_UP: {
+        const int mouse = event->button.button - SDL_BUTTON_LEFT + KHDAYS_MOUSE_LEFT; /* SDL's 1-5 */
+        if (mouse < KHDAYS_MOUSE_LEFT || mouse > KHDAYS_MOUSE_X2) {
+            return;
+        }
+        state.mouse[mouse] = (uint8_t)(event->type == SDL_EVENT_MOUSE_BUTTON_DOWN);
+        if (state.mouse[mouse]) {
+            mouse_pressed(mouse);
+        }
+        break;
+    }
+    case SDL_EVENT_MOUSE_WHEEL: {
+        const float y = event->wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -event->wheel.y : event->wheel.y;
+        const int w = y > 0.0f ? 0 : 1; /* up, down */
+        if (y == 0.0f) {
+            return;
+        }
+        state.mouse[KHDAYS_MOUSE_WHEEL_UP + w] = 1;
+        wheel_until[w] = SDL_GetTicks() + WHEEL_PRESS_MS;
+        mouse_pressed(KHDAYS_MOUSE_WHEEL_UP + w);
+        break;
+    }
+    case SDL_EVENT_MOUSE_MOTION:
+        /* the mouse camera: its motion summed, right and up positive, as the camera stick's (with
+         * the camera's inversions); taken only while the window holds the mouse (window.c) */
+        if (!SDL_GetWindowRelativeMouseMode(SDL_GetWindowFromID(event->motion.windowID))) {
+            return;
+        }
+        state.mouse_x += profile.enh.camera_invert_x ? -event->motion.xrel : event->motion.xrel;
+        state.mouse_y += profile.enh.camera_invert_y ? event->motion.yrel : -event->motion.yrel;
+        break;
+    case SDL_EVENT_GAMEPAD_ADDED: gamepad_added(event->gdevice.which); break;
+    case SDL_EVENT_GAMEPAD_REMOVED: gamepad_removed(event->gdevice.which); break;
+    case SDL_EVENT_JOYSTICK_ADDED: joystick_added(event->jdevice.which); return;
+    case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+    case SDL_EVENT_GAMEPAD_BUTTON_UP:
+        pad_button(event->gbutton.which, (SDL_GamepadButton)event->gbutton.button,
+                   event->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN);
+        break;
+    case SDL_EVENT_GAMEPAD_AXIS_MOTION:
+        pad_axis(event->gaxis.which, (SDL_GamepadAxis)event->gaxis.axis, event->gaxis.value);
+        break;
+    case SDL_EVENT_WINDOW_FOCUS_LOST:
+        /* With another copy of the port on the same PC, this
+         * copy's player keeps playing with their gamepad while the other
+         * window has the focus. */
+        if (khdays_host_other_copies()) {
+            SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+        }
+        /* SDL sends no gamepad events to an unfocused window, so a button
+         * released meanwhile would stay held: release everything now. */
+        stylus_down = 0;
+        memset(state.key, 0, sizeof(state.key));
+        memset(state.mouse, 0, sizeof(state.mouse));
+        wheel_until[0] = wheel_until[1] = 0;
+        clear_pad_state();
+        break;
+    case SDL_EVENT_WINDOW_FOCUS_GAINED:
+        /* What is held as the window comes back only counts once released. */
+        read_keyboard();
+        read_active_pad();
+        khdays_bindings_mask_held(&state);
+        break;
+    default: return;
+    }
+    send();
+}

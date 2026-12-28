@@ -1,0 +1,13 @@
+--- a/src/render/opengles2/SDL_render_gles2.c
++++ b/src/render/opengles2/SDL_render_gles2.c
+@@ -1918,7 +1918,9 @@
+     texture->internal = data;
+     renderdata->glActiveTexture(GL_TEXTURE0);
+     renderdata->glBindTexture(data->texture_type, data->texture);
+-    if (texture->format != SDL_PIXELFORMAT_EXTERNAL_OES) {
++    /* khdays GLES external texture: a texture the caller made (host/render/gles/gles_gpu.c: glTexStorage2D, an
++     * immutable format the Mali's images need) keeps its storage: SDL does not make it again here. */
++    if (texture->format != SDL_PIXELFORMAT_EXTERNAL_OES && !data->texture_external) {
+         renderdata->glTexImage2D(data->texture_type, 0, format, texture->w, texture->h, 0, format, type, NULL);
+         if (!GL_CheckError("glTexImage2D()", renderer)) {
+             if (!data->texture_external) {
